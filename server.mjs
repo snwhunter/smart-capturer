@@ -2,8 +2,6 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAnalyzer } from './ai.mjs';
-import { createRouter } from './router.mjs';
 import { createDriveStore } from './drive.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -13,8 +11,6 @@ const uploadDir = path.join(dataDir, 'uploads');
 const port = Number(process.env.PORT || 8080);
 const storageBucket = process.env.STORAGE_BUCKET || '';
 const accessKey = process.env.CAPTURE_ACCESS_KEY || '';
-const analyzer = createAnalyzer();
-const router = await createRouter();
 const personalDriveStore = createDriveStore();
 const workDriveStore = createDriveStore({
   env: { ...process.env, DRIVE_FOLDER_ID: process.env.WORK_DRIVE_FOLDER_ID || '' }
@@ -87,25 +83,6 @@ function parseDataUrl(dataUrl){
   }
 }
 
-function fallbackContext({kind,text='',filename=''}){
-  const s=`${text} ${filename}`.toLowerCase();
-  let category='Other';
-  if(/receipt|invoice|oreilly|o'reilly|autozone|napa|costco|walmart|amazon/.test(s)) category='Receipt';
-  else if(/recipe|ingredients|cook|bake|instagram|reel|food/.test(s)) category='Recipe';
-  else if(/work|job|panel|plc|machine|wiring|controls/.test(s)) category='Work Photo';
-  else if(/family|old photo|archive|grandma|grandpa/.test(s)) category='Old Photo / Archive';
-  else if(/subaru|tacoma|f-?350|mach-?e|rsx|highlander|vehicle|car/.test(s)) category='Vehicle';
-  return {
-    category,
-    title:filename ? filename.replace(/\.[^.]+$/,'') : (kind==='link'?'Captured link':'New capture'),
-    context:text||'',
-    tags:[],
-    confidence:category==='Other'?.25:.55,
-    destination_hint:category==='Recipe'?'Recipes / myApron':category==='Receipt'?'Receipts':category,
-    extracted:{}
-  };
-}
-
 let cachedToken={value:'',expires:0};
 async function googleAccessToken(){
   if(cachedToken.value && cachedToken.expires>Date.now()+60000) return cachedToken.value;
@@ -155,7 +132,8 @@ async function saveCapture(p){
     created_at:now.toISOString(),
     scope,
     workflow_status:'to_be_sorted',
-    recognition_status:analyzer.configured?'pending':'not_run',
+    recognition_status:'pending',
+    processing_status:'waiting_for_ai',
     destination:destinationFor(scope),
     files,
     ...(p.metadata||{}),
@@ -384,37 +362,6 @@ async function updateCapture(id,scope,patch){
   return record;
 }
 
-async function processCapture(id,scope){
-  const current=await readCapture(id,scope);
-  if(!current) return null;
-  if(!['link','data'].includes(current.kind)) throw new ValidationError('Backend text processing is available for link and data records.');
-  await updateCapture(id,scope,{processing_status:'processing',message:'Backend processing started'});
-  try {
-    const base=fallbackContext({kind:current.kind,text:current.original_text||'',filename:''});
-    const result=await analyzer.analyze({kind:current.kind,text:current.original_text||''},base);
-    const recognized=result.source==='gemini' || result.source==='openai';
-    const locked=Boolean(current.context_locked);
-    const tags=[...new Set([...(locked && Array.isArray(current.tags) ? current.tags : []),...(Array.isArray(result.tags) ? result.tags : [])])];
-    return await updateCapture(id,scope,{
-      category:locked && current.category ? current.category : result.category,
-      title:locked && current.title ? current.title : result.title,
-      context:locked && current.context ? current.context : result.context,
-      tags,
-      confidence:result.confidence,
-      destination_hint:result.destination_hint,
-      extracted:result.extracted,
-      analysis_source:result.source,
-      analyzed_at:new Date().toISOString(),
-      recognition_status:recognized?'recognized':'not_run',
-      processing_status:recognized?'complete':'waiting_for_ai',
-      message:recognized?`Backend recognized this as ${result.category}`:'Saved; awaiting backend AI recognition'
-    });
-  } catch(error){
-    await updateCapture(id,scope,{processing_status:'failed',recognition_status:'failed',message:'Saved; backend processing failed'});
-    throw error;
-  }
-}
-
 async function api(req,res,url){
   if(req.method==='GET' && url.pathname==='/api/health'){
     return json(res,200,{
@@ -424,18 +371,10 @@ async function api(req,res,url){
       auth_required:Boolean(accessKey),
       storage:personalDriveStore.configured?'google-drive':storageBucket?'gcs':'local-development',
       scopes:{personal:true,work:workDriveStore.configured||Boolean(storageBucket)||!personalDriveStore.configured},
-      ai:analyzer.configured,
-      ai_provider:analyzer.provider,
-      ai_model:analyzer.model
+      ai:false
     });
   }
   if(!authorized(req)) return json(res,401,{error:'Family access code required'});
-
-  if(req.method==='POST' && url.pathname==='/api/analyze'){
-    const p=await bodyJson(req);
-    const base=fallbackContext({kind:p.kind,text:p.text,filename:p.file?.name});
-    return json(res,200,await analyzer.analyze(p,base));
-  }
 
   if(req.method==='POST' && url.pathname==='/api/save'){
     return json(res,200,await saveCapture(await bodyJson(req)));
@@ -445,12 +384,6 @@ async function api(req,res,url){
     const scope=captureScope(url.searchParams.get('scope'));
     const limit=url.searchParams.get('limit') || '50';
     return json(res,200,{ok:true,scope,records:await listCaptures(scope,limit)});
-  }
-
-  const processMatch=url.pathname.match(/^\/api\/captures\/([a-zA-Z0-9-]{10,120})\/process$/);
-  if(processMatch && req.method==='POST'){
-    const record=await processCapture(processMatch[1],captureScope(url.searchParams.get('scope')));
-    return record ? json(res,200,{ok:true,record}) : json(res,404,{error:'Capture not found'});
   }
 
   const statusMatch=url.pathname.match(/^\/api\/captures\/([a-zA-Z0-9-]{10,120})$/);
@@ -470,13 +403,12 @@ async function api(req,res,url){
     if(!current) return json(res,404,{error:'Capture not found'});
     const edits=cleanEditorPatch(await bodyJson(req,2*1024*1024),current);
     const rawChanged=edits.original_text!==current.original_text;
-    let record=await updateCapture(statusMatch[1],scope,{
+    const record=await updateCapture(statusMatch[1],scope,{
       ...edits,review_status:'validated',workflow_status:'reviewed',
-      processing_status:rawChanged?'queued':current.processing_status,
+      processing_status:rawChanged?'waiting_for_ai':current.processing_status,
       recognition_status:rawChanged?'pending':current.recognition_status,
-      message:rawChanged?'Edits validated; backend reprocessing started':'Record edits validated and saved'
+      message:rawChanged?'Edits saved; eligible for separate sorting':'Record edits validated and saved'
     });
-    if(rawChanged && ['link','data'].includes(current.kind)) record=await processCapture(statusMatch[1],scope);
     return json(res,200,{ok:true,record});
   }
 
@@ -485,8 +417,7 @@ async function api(req,res,url){
 
 async function serve(req,res,url){
   let rel=decodeURIComponent(url.pathname);
-  if(rel==='/router-test') rel='/router-test.html';
-  else if(rel==='/' || rel==='/capture' || rel==='/work' || /^\/record\/[a-zA-Z0-9-]{10,120}$/.test(rel)) rel='/index.html';
+  if(rel==='/' || rel==='/capture' || rel==='/work' || /^\/record\/[a-zA-Z0-9-]{10,120}$/.test(rel)) rel='/index.html';
   const target=path.normalize(path.join(publicDir,rel));
   if(!target.startsWith(publicDir)){
     res.writeHead(403);
