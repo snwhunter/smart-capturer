@@ -202,10 +202,32 @@ export function createDriveStore({ env = process.env, fetchImpl = globalThis.fet
         throw new Error('The ToBeSorted inbox could not be read from Google Drive.');
       }
     },
-    async updateCapture(captureId, patch) {
+    async readCaptureImage(captureId) {
+      if (!/^[a-zA-Z0-9-]{10,120}$/.test(captureId)) throw new Error('Invalid capture ID');
+      const files = await findFiles(captureId, 'content');
+      const image = files.find(f => /^image\/(jpeg|png|webp|gif|heic|heif)$/.test(f.mimeType));
+      const maxBytes = 8 * 1024 * 1024;
+      if (!image || !(Number(image.size) > 0 && Number(image.size) <= maxBytes)) {
+        throw new Error('No supported inbox image under 8 MiB');
+      }
+      const token = await accessToken();
+      const response = await checkedResponse(fetchImpl,
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(image.id)}?alt=media&supportsAllDrives=true`,
+        { headers: { authorization: `Bearer ${token}` } }, 'read-image');
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of response.body) {
+        size += chunk.length;
+        if (size > maxBytes) throw new Error('Inbox image exceeds 8 MiB');
+        chunks.push(chunk);
+      }
+      if (!size) throw new Error('Inbox image is empty');
+      return { name: image.name, dataUrl: `data:${image.mimeType};base64,${Buffer.concat(chunks).toString('base64')}` };
+    },
+    async updateCapture(captureId, patch, expectedModifiedTime) {
       try {
         const current = await readMetadata(captureId);
-        if (!current) return null;
+        if (!current || (expectedModifiedTime && expectedModifiedTime !== current.file.modifiedTime)) return null;
         const record = { ...current.record, ...patch, id: captureId, updated_at: new Date().toISOString() };
         await replaceMetadata(current.file.id, record);
         return record;

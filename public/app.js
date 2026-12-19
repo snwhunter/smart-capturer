@@ -258,17 +258,9 @@ async function runQueue() {
 
 async function processJob(job) {
   const kind = job.kind || 'image';
-  let stored = job.stage === 'saved';
-  if (kind !== 'image' && job.stage === 'saved') {
-    try {
-      await processSavedRecord(job);
-      await queueDelete(job.id);
-    } catch {
-      const attempts = (job.attempts || 0) + 1;
-      const delay = Math.min(60000, 5000 * 2 ** Math.min(attempts - 1, 4));
-      await queuePut({ ...job, attempts, next_attempt_at: Date.now() + delay });
-      setTimeout(runQueue, delay);
-    }
+  // Older clients queued a second job stage only after the record was persisted.
+  if (job.stage === 'saved') {
+    await queueDelete(job.id);
     return;
   }
   upsertRecent({ id: job.id, upload_status: 'uploading', message: `Uploading to ${inboxName}` });
@@ -283,7 +275,7 @@ async function processJob(job) {
           kind, capture_status: 'saved', workflow_status: 'to_be_sorted',
           device_id: job.device_id || state.deviceId, device_name: job.device_name || state.deviceName,
           domain: job.domain || '', domain_locked: Boolean(job.domain),
-          recognition_status: 'pending', processing_status: kind === 'image' ? undefined : 'queued', destination: inboxName,
+          recognition_status: 'pending', processing_status: 'waiting_for_ai', destination: inboxName,
           original_filename: kind === 'image' ? job.name : undefined,
           original_text: kind === 'image' ? undefined : job.text,
           context_locked: Boolean(job.launch_context),
@@ -298,64 +290,9 @@ async function processJob(job) {
       id: job.id, upload_status: 'saved', destination: saved.destination || inboxName,
       file_count: saved.file_count, bytes_saved: saved.bytes_saved, message: `Saved in ${saved.destination || inboxName}`
     });
-    stored = true;
-    if (kind === 'image') {
-      await queueDelete(job.id);
-      await analyzeQueued(job, file);
-    } else {
-      await queuePut({ ...job, stage: 'saved', attempts: 0, next_attempt_at: 0 });
-      await processSavedRecord(job);
-      await queueDelete(job.id);
-    }
+    await queueDelete(job.id).catch(error => console.warn('Could not clear saved queue entry', error));
   } catch (error) {
-    if (stored && kind !== 'image') return;
     upsertRecent({ id: job.id, upload_status: 'failed', recognition_status: 'not_run', message: error.message });
-  }
-}
-
-async function processSavedRecord(job) {
-  upsertRecent({ id: job.id, workflow_status: 'processing', recognition_status: 'pending', message: 'Saved; backend processing started' });
-  try {
-    const result = await responseJsonOrThrow(await apiFetch(`/api/captures/${job.id}/process?scope=${scope}`, {
-      method: 'POST', keepalive: true
-    }));
-    const record = result.record || {};
-    upsertRecent({ id: job.id, ...record, upload_status: 'saved', message: record.message || 'Backend processing complete' });
-  } catch (error) {
-    upsertRecent({ id: job.id, upload_status: 'saved', processing_status: 'failed', workflow_status: 'to_be_sorted', recognition_status: 'failed', message: `Saved; backend processing will retry: ${error.message}` });
-    throw error;
-  }
-}
-
-async function analyzeQueued(job, file) {
-  try {
-    const result = await responseJsonOrThrow(await apiFetch('/api/analyze', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ kind: 'image', file })
-    }));
-    const succeeded = result.source === 'gemini' || result.source === 'openai';
-    const recognitionStatus = succeeded ? 'recognized' : result.source === 'local-fallback' ? 'not_run' : 'failed';
-    const launch = job.launch_context || {};
-    const tags = [...new Set([...(launch.tags || []), ...(Array.isArray(result.tags) ? result.tags : [])])];
-    const patch = {
-      recognition_status: recognitionStatus,
-      category: launch.category || result.category,
-      title: launch.title || result.title,
-      context: launch.context || result.context,
-      tags,
-      confidence: result.confidence,
-      destination_hint: result.destination_hint,
-      extracted: result.extracted,
-      analysis_source: result.source,
-      analyzed_at: new Date().toISOString(),
-      message: succeeded ? `Recognized as ${result.category}` : 'Saved; awaiting later recognition'
-    };
-    await responseJsonOrThrow(await apiFetch(`/api/captures/${job.id}?scope=${scope}`, {
-      method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch)
-    }));
-    upsertRecent({ id: job.id, ...patch });
-  } catch (error) {
-    upsertRecent({ id: job.id, recognition_status: 'failed', message: `Saved; recognition failed: ${error.message}` });
   }
 }
 
@@ -466,39 +403,6 @@ $('#cameraInput').addEventListener('change', event => enqueueImages([...event.ta
 $('#fileInput').addEventListener('change', event => enqueueImages([...event.target.files]));
 $('#analyzeLink').addEventListener('click', () => enqueueText('link', $('#linkInput').value.trim()));
 $('#analyzeData').addEventListener('click', () => enqueueText('data', $('#dataInput').value.trim()));
-
-async function analyzeText(kind, text) {
-  if (!text) return;
-  state.text = text;
-  setStatus('Analyzing context…');
-  try {
-    const result = await responseJsonOrThrow(await apiFetch('/api/analyze', {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind, text })
-    }));
-    fillContext(result);
-  } catch (error) {
-    setStatus(`Analysis unavailable: ${error.message}`);
-  }
-}
-
-function fillContext(result) {
-  const launch = state.launchContext || {};
-  const merged = {
-    ...result,
-    category: launch.category || result.category,
-    title: launch.title || result.title,
-    context: launch.context || result.context,
-    tags: [...new Set([...(launch.tags || []), ...(Array.isArray(result.tags) ? result.tags : [])])]
-  };
-  state.analysis = merged;
-  $('#category').value = [...$('#category').options].some(option => option.value === merged.category) ? merged.category : 'Other';
-  $('#title').value = merged.title || '';
-  $('#context').value = merged.context || '';
-  $('#tags').value = merged.tags.join(', ');
-  $('#destination').value = result.destination_hint || inboxName;
-  $('#confidence').textContent = `${Math.round((result.confidence || 0) * 100)}% guess`;
-  $('#contextCard').classList.remove('hidden');
-}
 
 $('#saveCapture').addEventListener('click', async () => {
   const metadata = {

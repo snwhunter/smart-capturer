@@ -6,11 +6,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-test('HTTP routes keep credentials server-side and preserve auth and local fallback', { timeout: 15000 }, async t => {
+test('HTTP routes keep credentials server-side and preserve auth and save without any sorter', { timeout: 15000 }, async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'smart-capturer-test-'));
   const child = spawn(process.execPath, ['server.mjs'], {
     cwd: new URL('..', import.meta.url),
-    env: { ...process.env, PORT: '0', DATA_DIR: dataDir, STORAGE_BUCKET: '', AI_PROVIDER: 'gemini', GEMINI_API_KEY: '', OPENAI_API_KEY: 'unused-test-secret', CAPTURE_ACCESS_KEY: 'test-family' },
+    env: { ...process.env, PORT: '0', DATA_DIR: dataDir, STORAGE_BUCKET: '', AI_PROVIDER: 'intentionally-invalid', GEMINI_API_KEY: '', OPENAI_API_KEY: 'unused-test-secret', CAPTURE_ACCESS_KEY: 'test-family' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   const exited = once(child, 'exit');
@@ -31,16 +31,13 @@ test('HTTP routes keep credentials server-side and preserve auth and local fallb
   });
   const base = `http://127.0.0.1:${port}`;
   const health = await (await fetch(`${base}/api/health`)).json();
-  assert.equal(health.ai_provider, 'gemini');
   assert.equal(health.ai, false);
   assert.equal(health.auth_required, true);
   assert.doesNotMatch(JSON.stringify(health), /unused-test-secret|test-family/);
   assert.equal((await fetch(`${base}/api/analyze`, { method: 'POST', body: '{}' })).status, 401);
-  const analyzed = await (await fetch(`${base}/api/analyze`, {
+  assert.equal((await fetch(`${base}/api/analyze`, {
     method: 'POST', headers: { 'x-smart-capturer-key': 'test-family' }, body: JSON.stringify({ kind: 'data', text: 'Test receipt' })
-  })).json();
-  assert.equal(analyzed.category, 'Receipt');
-  assert.equal(analyzed.source, 'local-fallback');
+  })).status, 404);
   assert.equal((await fetch(`${base}/ai.mjs`)).status, 404);
   assert.equal((await fetch(`${base}/drive.mjs`)).status, 404);
   const clientResponse = await fetch(`${base}/app.js`);
@@ -100,11 +97,9 @@ test('HTTP routes keep credentials server-side and preserve auth and local fallb
   const processedResponse = await fetch(`${base}/api/captures/${dataId}/process?scope=personal`, {
     method: 'POST', headers: { 'x-smart-capturer-key': 'test-family' }
   });
-  assert.equal(processedResponse.status, 200);
-  const processed = await processedResponse.json();
-  assert.equal(processed.record.processing_status, 'waiting_for_ai');
-  assert.equal(processed.record.recognition_status, 'not_run');
-  assert.equal(processed.record.category, 'Receipt');
+  assert.equal(processedResponse.status, 404);
+  const savedData = await dataSavedResponse.json();
+  assert.equal(savedData.record.original_text, 'NAPA receipt 42');
 
   const editedResponse = await fetch(`${base}/api/captures/${dataId}?scope=personal`, {
     method: 'PUT',

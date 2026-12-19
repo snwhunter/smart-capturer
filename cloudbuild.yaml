@@ -7,29 +7,26 @@ steps:
   - name: gcr.io/cloud-builders/docker
     args: ['push', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/smart-capturer:$COMMIT_SHA']
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
-    entrypoint: gcloud
+    entrypoint: bash
     args:
-      - run
-      - deploy
-      - smart-capturer
-      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/smart-capturer:$COMMIT_SHA
-      - --region=${_REGION}
-      - --platform=managed
-      - --allow-unauthenticated
-      - --service-account=smart-capturer@${PROJECT_ID}.iam.gserviceaccount.com
-      - --update-env-vars=STORAGE_BUCKET=${_STORAGE_BUCKET},DRIVE_FOLDER_ID=${_DRIVE_FOLDER_ID},WORK_DRIVE_FOLDER_ID=${_WORK_DRIVE_FOLDER_ID},AI_ENABLED=${_AI_ENABLED},AI_PROVIDER=${_AI_PROVIDER},GEMINI_MODEL=${_GEMINI_MODEL},OPENAI_MODEL=${_OPENAI_MODEL}
-      - --update-secrets=${_AI_KEY_ENV}=${_AI_KEY_SECRET}:${_AI_KEY_VERSION},GOOGLE_DRIVE_CREDENTIALS_JSON=smart-capturer-drive-oauth:1,CAPTURE_ACCESS_KEY=smart-capturer-family-key:latest
+      - -ceu
+      - |
+        # Feature-branch builds must never deploy the live capture service.
+        if [[ "$BRANCH_NAME" != "main" && "${_DEPLOY_CAPTURE}" != "true" ]]; then
+          echo "Capture deployment skipped (not main or an explicit manual deployment)."
+          exit 0
+        fi
+        gcloud run deploy smart-capturer \
+          --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/smart-capturer:$COMMIT_SHA \
+          --region=${_REGION} --platform=managed --allow-unauthenticated \
+          --service-account=smart-capturer@${PROJECT_ID}.iam.gserviceaccount.com \
+          --update-env-vars=STORAGE_BUCKET=${_STORAGE_BUCKET},DRIVE_FOLDER_ID=${_DRIVE_FOLDER_ID},WORK_DRIVE_FOLDER_ID=${_WORK_DRIVE_FOLDER_ID} \
+          --update-secrets=GOOGLE_DRIVE_CREDENTIALS_JSON=smart-capturer-drive-oauth:1,CAPTURE_ACCESS_KEY=smart-capturer-family-key:latest
 images:
   - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/smart-capturer:$COMMIT_SHA'
 serviceAccount: 'projects/$PROJECT_ID/serviceAccounts/smart-capturer-build@$PROJECT_ID.iam.gserviceaccount.com'
 substitutions:
-  _AI_ENABLED: 'false'
-  _AI_PROVIDER: gemini
-  _GEMINI_MODEL: gemini-3.6-flash
-  _OPENAI_MODEL: gpt-5.6-luna
-  _AI_KEY_ENV: GEMINI_API_KEY
-  _AI_KEY_SECRET: smart-capturer-gemini
-  _AI_KEY_VERSION: '1'
+  _DEPLOY_CAPTURE: 'false'
   _REGION: us-west1
   _REPOSITORY: smart-capturer
   _STORAGE_BUCKET: hunter-apps-smart-capturer
